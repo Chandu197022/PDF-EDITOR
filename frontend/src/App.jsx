@@ -1,4 +1,3 @@
-
 import { useEffect, useMemo, useState } from "react";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -22,6 +21,11 @@ const supabase = createClient(
   import.meta.env.VITE_SUPABASE_URL,
   import.meta.env.VITE_SUPABASE_ANON_KEY
 );
+
+// BACKEND API URL
+const API_BASE = (
+  import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
+).replace(/\/$/, "");
 
 // AUTHENTICATION COMPONENT
 function Auth() {
@@ -455,6 +459,7 @@ function App() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(null);
   const [apiStatus, setApiStatus] = useState("checking");
+  const [paymentBusy, setPaymentBusy] = useState(false);
 
   // CHECK LOGIN SESSION
   useEffect(() => {
@@ -510,6 +515,151 @@ function App() {
 
     if (error) {
       setMessage({ type: "error", text: error.message });
+    }
+  }
+
+  // RAZORPAY PAYMENT INTEGRATION
+  async function startPayment() {
+    if (!session?.access_token) {
+      setMessage({
+        type: "error",
+        text: "Please sign in before making a payment."
+      });
+      return;
+    }
+
+    setPaymentBusy(true);
+    setMessage(null);
+
+    try {
+      // Load Razorpay Checkout only when the user clicks Pay now.
+      if (!window.Razorpay) {
+        await new Promise((resolve, reject) => {
+          const script = document.createElement("script");
+          script.src = "https://checkout.razorpay.com/v1/checkout.js";
+          script.onload = resolve;
+          script.onerror = () => reject(
+            new Error("Could not load Razorpay Checkout. Check your internet connection.")
+          );
+          document.body.appendChild(script);
+        });
+      }
+
+      // Create the order on the backend.
+      const orderResponse = await fetch(`${API_BASE}/api/create-order`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${session.access_token}`
+        }
+      });
+
+      const orderData = await orderResponse.json();
+
+      if (!orderResponse.ok) {
+        throw new Error(
+          orderData.detail || "Unable to create payment order."
+        );
+      }
+
+      if (!orderData.key_id || !orderData.order_id) {
+        throw new Error(
+          "Payment configuration is incomplete. Please contact support."
+        );
+      }
+
+      const options = {
+        key: orderData.key_id,
+        amount: orderData.amount,
+        currency: orderData.currency || "INR",
+        name: "PDF Studio",
+        description: "PDF Studio access",
+        order_id: orderData.order_id,
+
+        prefill: {
+          email: session.user.email || ""
+        },
+
+        theme: {
+          color: "#5548cf"
+        },
+
+        // Verify payment on the backend.
+        handler: async function (paymentResponse) {
+          try {
+            const verifyResponse = await fetch(
+              `${API_BASE}/api/verify-payment`,
+              {
+                method: "POST",
+                headers: {
+                  "Content-Type": "application/json",
+                  Authorization: `Bearer ${session.access_token}`
+                },
+                body: JSON.stringify({
+                  razorpay_payment_id:
+                    paymentResponse.razorpay_payment_id,
+                  razorpay_order_id:
+                    paymentResponse.razorpay_order_id,
+                  razorpay_signature:
+                    paymentResponse.razorpay_signature
+                })
+              }
+            );
+
+            const verifyData = await verifyResponse.json();
+
+            if (!verifyResponse.ok || !verifyData.verified) {
+              throw new Error(
+                verifyData.detail || "Payment verification failed."
+              );
+            }
+
+            setMessage({
+              type: "success",
+              text: "Payment verified successfully. Thank you for your purchase!"
+            });
+
+          } catch (error) {
+            setMessage({
+              type: "error",
+              text: error.message ||
+                "Payment verification failed. Please contact support."
+            });
+          } finally {
+            setPaymentBusy(false);
+          }
+        },
+
+        modal: {
+          ondismiss: () => {
+            setPaymentBusy(false);
+            setMessage({
+              type: "error",
+              text: "Payment window closed. No payment confirmation was received."
+            });
+          }
+        }
+      };
+
+      const checkout = new window.Razorpay(options);
+
+      checkout.on("payment.failed", function (response) {
+        setPaymentBusy(false);
+        setMessage({
+          type: "error",
+          text: response.error?.description ||
+            "Payment failed. Please try again."
+        });
+      });
+
+      checkout.open();
+
+    } catch (error) {
+      setPaymentBusy(false);
+      setMessage({
+        type: "error",
+        text: error.message ||
+          "Unable to start payment. Please try again."
+      });
     }
   }
 
@@ -694,6 +844,26 @@ function App() {
           <UserCircle size={16}/>
           {session.user.email}
         </span>
+
+        {/* RAZORPAY PAYMENT BUTTON */}
+        <button
+          onClick={startPayment}
+          disabled={paymentBusy}
+          style={{
+            display: "flex",
+            alignItems: "center",
+            gap: "5px",
+            padding: "8px 12px",
+            border: "none",
+            borderRadius: "7px",
+            background: "#5548cf",
+            color: "white",
+            cursor: paymentBusy ? "wait" : "pointer",
+            opacity: paymentBusy ? 0.7 : 1
+          }}
+        >
+          {paymentBusy ? "Please wait..." : "Pay now"}
+        </button>
 
         <button
           onClick={signOut}
