@@ -18,10 +18,9 @@ import {
 
 // SUPABASE CONNECTION
 const supabase = createClient(
-  import.meta.env.VITE_SUPABASE_URL,
-  import.meta.env.VITE_SUPABASE_ANON_KEY
+  "https://hvbwlbojzykqdejouzvp.supabase.co",
+  "sb_publishable_WA9-vBIQj2HOflZ-TFPK8A_RddtpIgM"
 );
-
 // BACKEND API URL
 const API_BASE = (
   import.meta.env.VITE_API_URL || "http://127.0.0.1:8000"
