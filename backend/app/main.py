@@ -1,4 +1,3 @@
-
 import io
 import json
 import os
@@ -115,8 +114,15 @@ async def create_payment_order(authorization: str = Header(None)):
             "key_id": os.getenv("RAZORPAY_KEY_ID")
         }
 
-    except Exception:
-        raise HTTPException(status_code=502, detail="Unable to create Razorpay order.")
+    except Exception as exc:
+        print(
+            f"RAZORPAY ORDER ERROR: {type(exc).__name__}: {exc}",
+            flush=True
+        )
+        raise HTTPException(
+            status_code=502,
+            detail="Unable to create Razorpay order. Check backend logs."
+        )
 
 
 @app.post("/api/verify-payment")
