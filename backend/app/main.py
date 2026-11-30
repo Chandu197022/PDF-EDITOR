@@ -1,13 +1,22 @@
+
 import io
 import json
 import os
 import re
+import hmac
+import hashlib
 from typing import List
 
 import fitz
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+import httpx
+import razorpay
+from dotenv import load_dotenv
+from pydantic import BaseModel
+from fastapi import FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+
+load_dotenv()
 
 app = FastAPI(title="PDF Studio API", version="2.0.0")
 
@@ -22,6 +31,123 @@ app.add_middleware(
 
 MAX_FILE_BYTES = 25 * 1024 * 1024
 
+
+# ---------------- RAZORPAY CONFIGURATION ----------------
+
+class PaymentVerification(BaseModel):
+    razorpay_payment_id: str
+    razorpay_order_id: str
+    razorpay_signature: str
+
+
+def get_razorpay_client():
+    key_id = os.getenv("RAZORPAY_KEY_ID")
+    key_secret = os.getenv("RAZORPAY_KEY_SECRET")
+
+    if not key_id or not key_secret:
+        raise HTTPException(
+            status_code=500,
+            detail="Razorpay credentials are not configured on the server."
+        )
+
+    return razorpay.Client(auth=(key_id, key_secret))
+
+
+async def require_supabase_user(authorization: str = Header(None)):
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Please log in first.")
+
+    token = authorization.split(" ", 1)[1]
+    supabase_url = os.getenv("SUPABASE_URL")
+    supabase_key = os.getenv("SUPABASE_ANON_KEY")
+
+    if not supabase_url or not supabase_key:
+        raise HTTPException(
+            status_code=500,
+            detail="Supabase authentication is not configured."
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=10) as client:
+            response = await client.get(
+                f"{supabase_url.rstrip('/')}/auth/v1/user",
+                headers={
+                    "apikey": supabase_key,
+                    "Authorization": f"Bearer {token}"
+                }
+            )
+
+        if response.status_code != 200:
+            raise HTTPException(status_code=401, detail="Invalid or expired login session.")
+
+        return response.json()
+
+    except httpx.RequestError:
+        raise HTTPException(status_code=503, detail="Could not verify your login session.")
+
+
+@app.post("/api/create-order")
+async def create_payment_order(authorization: str = Header(None)):
+    await require_supabase_user(authorization)
+
+    client = get_razorpay_client()
+
+    # Amount is in paise. Default: ₹1 for testing.
+    amount = int(os.getenv("PDF_STUDIO_PRICE_PAISE", "100"))
+
+    if amount < 100:
+        raise HTTPException(status_code=400, detail="Payment amount must be at least ₹1.")
+
+    try:
+        order = client.order.create({
+            "amount": amount,
+            "currency": "INR",
+            "receipt": f"pdfstudio_{os.urandom(8).hex()}",
+            "notes": {
+                "product": "PDF Studio"
+            }
+        })
+
+        return {
+            "order_id": order["id"],
+            "amount": order["amount"],
+            "currency": order["currency"],
+            "key_id": os.getenv("RAZORPAY_KEY_ID")
+        }
+
+    except Exception:
+        raise HTTPException(status_code=502, detail="Unable to create Razorpay order.")
+
+
+@app.post("/api/verify-payment")
+async def verify_payment(
+    payment: PaymentVerification,
+    authorization: str = Header(None)
+):
+    await require_supabase_user(authorization)
+
+    key_secret = os.getenv("RAZORPAY_KEY_SECRET")
+
+    if not key_secret:
+        raise HTTPException(status_code=500, detail="Razorpay secret is not configured.")
+
+    generated_signature = hmac.new(
+        key_secret.encode("utf-8"),
+        f"{payment.razorpay_order_id}|{payment.razorpay_payment_id}".encode("utf-8"),
+        hashlib.sha256
+    ).hexdigest()
+
+    if not hmac.compare_digest(generated_signature, payment.razorpay_signature):
+        raise HTTPException(status_code=400, detail="Payment signature verification failed.")
+
+    return {
+        "verified": True,
+        "message": "Payment verified successfully.",
+        "payment_id": payment.razorpay_payment_id
+    }
+
+
+# ---------------- EXISTING PDF FUNCTIONS ----------------
 
 async def read_pdf(upload: UploadFile) -> bytes:
     if not upload.filename or not upload.filename.lower().endswith(".pdf"):
@@ -135,8 +261,6 @@ async def replace_text(
         if rect.is_empty or not page_rect.contains(rect):
             raise HTTPException(400, "Selected text area is outside the page.")
 
-        # Redact only the selected span's rectangle, then write replacement text.
-        # PyMuPDF permanently removes the original text inside this area.
         pad_x = max(0.5, min(1.5, rect.width * 0.015))
         pad_y = max(0.3, min(1.0, rect.height * 0.06))
         redaction_rect = fitz.Rect(
@@ -148,7 +272,6 @@ async def replace_text(
         target.add_redact_annot(redaction_rect, fill=(1, 1, 1), cross_out=False)
         target.apply_redactions(images=fitz.PDF_REDACT_IMAGE_NONE, graphics=fitz.PDF_REDACT_LINE_ART_NONE)
 
-        # Use a built-in font for predictable portability. Shrink only as needed.
         fontsize = max(5.0, min(24.0, rect.height * 0.82))
         insert_rect = fitz.Rect(rect.x0, rect.y0 - 0.5, page_rect.x1 - 18, rect.y1 + max(2, rect.height * 0.25))
         inserted = False
@@ -167,7 +290,6 @@ async def replace_text(
                 break
             fontsize -= 0.5
         if not inserted:
-            # Wider fallback box; text may wrap onto additional lines.
             fallback = fitz.Rect(rect.x0, rect.y0 - 1, page_rect.x1 - 24, min(page_rect.y1 - 12, rect.y1 + rect.height * 2.2))
             spare = target.insert_textbox(fallback, new_text, fontname="helv", fontsize=5, color=(0, 0, 0))
             if spare < 0:
